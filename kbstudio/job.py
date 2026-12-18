@@ -7,7 +7,17 @@ from . import exporter, indexer, store, validate
 
 TIMEOUT = 1800
 # Token controls. Override with KB_MODEL, KB_EFFORT (low|medium|high), KB_MAX_TURNS.
-DEFAULT_MODEL, DEFAULT_EFFORT, DEFAULT_MAX_TURNS = "sonnet", "medium", 60
+DEFAULT_MODEL, DEFAULT_EFFORT, DEFAULT_MAX_TURNS = "claude-sonnet-5-5", "medium", 60
+# Models the user can pick per chat (model id -> label shown in the UI).
+MODELS = {"claude-fable-5-2": "Fable 5.2",
+          "claude-opus-5-5": "Opus 5.5: most capable",
+          "claude-sonnet-5-5": "Sonnet 5.5: balanced",
+          "claude-haiku-5-5": "Haiku 5.5: fastest, cheapest"}
+
+def model_for(ws: Path) -> str:
+    """The chat's chosen model, else KB_MODEL, else the default."""
+    chosen = store.read_json(ws / "meta.json", {}).get("model")
+    return chosen if chosen in MODELS else (os.environ.get("KB_MODEL") or DEFAULT_MODEL)
 
 EXPLORER = AgentDefinition(
     description="Read-only code explorer. Give it one component, path group or question; it returns a short "
@@ -31,7 +41,7 @@ def options(ws: Path, repo: Path, session=None, chat=False) -> ClaudeAgentOption
         disallowed_tools=deny,
         permission_mode="dontAsk", strict_mcp_config=True,
         setting_sources=["project"],      # loads the skills copied into the workspace
-        model=os.environ.get("KB_MODEL") or DEFAULT_MODEL,
+        model=model_for(ws),
         effort=os.environ.get("KB_EFFORT") or DEFAULT_EFFORT,
         max_turns=int(os.environ.get("KB_MAX_TURNS") or DEFAULT_MAX_TURNS),
         cli_path=os.environ.get("KB_CLAUDE_BIN") or None,

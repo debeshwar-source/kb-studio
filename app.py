@@ -2,7 +2,7 @@ import html, json, os, re, subprocess, sys
 from datetime import datetime
 from pathlib import Path
 import streamlit as st
-from kbstudio import chatd, exporter, store
+from kbstudio import chatd, exporter, job as jobmod, store
 
 st.set_page_config(page_title="KB Studio", layout="wide")
 
@@ -199,7 +199,7 @@ hero = not have_kb and not messages and not job
 
 def repo_row():
     """Small repo path field and Create KB button."""
-    rc1, rc2 = st.columns([5, 2])
+    rc1, rcm, rc2 = st.columns([5, 2, 2])
     path = rc1.text_input("Repository path", value=meta_ws.get("repo") or "", key=f"repo-{cid}",
                           placeholder="Local repository path, e.g. /Users/me/project",
                           label_visibility="collapsed", disabled=have_kb or bool(job)).strip()
@@ -209,6 +209,14 @@ def repo_row():
         repo = None
     if repo and str(repo) != meta_ws.get("repo"):
         store.set_repo(ws, repo)
+    cur = jobmod.model_for(ws)
+    models = list(jobmod.MODELS) + ([cur] if cur not in jobmod.MODELS else [])   # KB_MODEL may be a full id
+    pick = rcm.selectbox("Model", models, index=models.index(cur), key=f"model-{cid}-{cur}",
+                         format_func=lambda m: jobmod.MODELS.get(m, m), label_visibility="collapsed",
+                         disabled=bool(job), help="Claude model used for this chat")
+    if pick != cur:
+        store.touch(ws, model=pick)
+        st.rerun()
     if rc2.button("Create KB (10 pages)", type="primary", width="stretch",
                   disabled=bool(job) or have_kb or repo is None,
                   help="Write an overview of the whole project, at most 10 pages"):
