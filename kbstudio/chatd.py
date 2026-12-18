@@ -35,15 +35,19 @@ def stop(ws: Path):
 
 async def serve(ws: Path):
     repo = Path(store.read_json(ws / "meta.json", {})["repo"])
-    pidfile, client, last = ws / "chatd.pid", None, time.time()
+    pidfile, client, client_model, last = ws / "chatd.pid", None, None, time.time()
     pidfile.write_text(str(os.getpid()))
 
     async def ask(prompt, session):
-        nonlocal client
+        nonlocal client, client_model
         if os.environ.get("KB_FAKE_AGENT"):
             return await asyncio.to_thread(J.run_claude, ws, repo, prompt, session, True)
         with open(ws / "job.log", "a") as log:
+            if client is not None and client_model != J.model_for(ws):
+                await client.disconnect()          # the user switched model: reconnect and resume the session
+                client = None
             if client is None:
+                client_model = J.model_for(ws)
                 client = ClaudeSDKClient(J.options(ws, repo, session, chat=True))
                 await client.connect()
             await client.query(prompt)

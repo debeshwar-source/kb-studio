@@ -5,7 +5,8 @@ Turns a local repository into a layered, reviewed knowledge base.
     pip install -r requirements.txt
     claude            # once, to install/sign in to Claude Code
     streamlit run app.py
-Optional: `KB_MODEL=opus streamlit run app.py`
+Pick the Claude model (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5) per chat from the dropdown next to the repo path.
+`KB_MODEL` sets the default for new chats, e.g. `KB_MODEL=claude-opus-5-5 streamlit run app.py`.
 
 ## Process standard
 | Step | Who | Done by |
@@ -31,7 +32,7 @@ To change the standard, edit that file (and `validate.py` if headings or limits 
 - *Download this chat (.zip)* gives a portable archive. Every run's log and output is kept in `workspaces/<chat>/history/`.
 - **Chat stays warm.** Each chat has one background worker that keeps a single Claude session open and streams
   replies as they are written. It stops after `KB_CHAT_IDLE` seconds (default 900) without messages and restarts on demand.
-- Token controls: `KB_MODEL` (default sonnet), `KB_EFFORT` (medium), `KB_MAX_TURNS` (60), `KB_EXPLORER_MODEL`.
+- Token controls: `KB_MODEL` (default claude-sonnet-5-5), `KB_EFFORT` (medium), `KB_MAX_TURNS` (60), `KB_EXPLORER_MODEL`.
 
 ## Demo tips
 Generation takes a while on a real repo, so generate and approve the overview
