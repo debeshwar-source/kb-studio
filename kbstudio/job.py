@@ -3,7 +3,7 @@ import asyncio, json, os, subprocess, sys, time
 from pathlib import Path
 from claude_agent_sdk import (AgentDefinition, AssistantMessage, ClaudeAgentOptions, CLINotFoundError, ResultMessage,
                               StreamEvent, TextBlock, ToolUseBlock, query)
-from . import exporter, indexer, store, validate
+from . import exporter, graph, indexer, store, validate
 
 TIMEOUT = 1800
 # Token controls. Override with KB_MODEL, KB_EFFORT (low|medium|high), KB_MAX_TURNS.
@@ -33,10 +33,13 @@ EXPLORER = AgentDefinition(
 def options(ws: Path, repo: Path, session=None, chat=False) -> ClaudeAgentOptions:
     root = "/" + repo.as_posix()          # '//abs/path' is an absolute rule
     deny = [f"Read({root}/**/{g})" for g in (".env*", "*.pem", "*.key", "*secret*", "*credential*")]
+    machine = store.read_json(ws / "meta.json", {}).get("mode") == "machine"
     return ClaudeAgentOptions(
         cwd=ws, add_dirs=[repo],
         tools=["Read", "Glob", "Grep", "Write", "Edit", "Skill", "Agent"],
-        allowed_tools=["Skill", "Agent", "Edit(./kb/pages/**)" if chat else "Edit(./kb/**)"],
+        allowed_tools=["Skill", "Agent", "Edit(./kb/pages/**)" if chat else "Edit(./kb/**)"]
+                      + (["mcp__code-review-graph"] if machine else []),
+        mcp_servers=graph.mcp_servers(ws, repo) if machine else {},
         agents={"explorer": EXPLORER},
         disallowed_tools=deny,
         permission_mode="dontAsk", strict_mcp_config=True,
@@ -150,6 +153,14 @@ async def chat_turn(ws: Path, repo: Path, job: dict, ask):
           "or why you did not.\n"
           "Never edit anything outside kb/pages. Use the `explorer` subagent when an answer needs more than a "
           f"couple of files.\n\nMessage: {job['question']}")
+    if store.read_json(ws / "meta.json", {}).get("mode") == "machine":
+        try:
+            if not (graph.graph_dir(ws) / "graph.db").exists():
+                await asyncio.to_thread(graph.build, ws, repo)
+        except RuntimeError as exc:
+            store.post(ws, "assistant", f"⚠️ {exc}")
+            return
+        prompt = graph.chat_rules(ws) + prompt
     session, answer = await ask(prompt, chat.get("session"))
     changed = [p.stem for p in (ws / "kb/pages").glob("*.md") if before.get(p.stem) != p.read_text()]
     for pid in changed:
@@ -170,9 +181,50 @@ async def chat_turn(ws: Path, repo: Path, job: dict, ask):
     await asyncio.to_thread(export_files, ws, changed)
     store.post(ws, "assistant", answer or "(no answer)", files=changed)
 
+def main_agent(ws: Path, repo: Path, job: dict):
+    """Machine-mode run: writes kb/agent/AGENT.md and recipes for a coding agent, then posts the result."""
+    from . import agent_kb
+    status = {**job, "status": "running", "pid": os.getpid(), "started": store.now()}
+
+    def update(step, **kw):
+        status.update(step=step, **kw)
+        store.write_json(ws / "status.json", status)
+
+    try:
+        (ws / "job.log").write_text("")
+        (ws / "live.md").write_text("")
+        (ws / "kb/agent/recipes").mkdir(parents=True, exist_ok=True)
+        update("Building the code graph")
+        summary = graph.build(ws, repo)
+        (ws / "kb/agent/graph_facts.md").write_text(graph.facts(ws, repo))
+        (ws / "job.log").open("a").write(f"{time.strftime('%H:%M:%S')} {summary}\n")
+        update("Claude is writing the machine KB")
+        run_claude(ws, repo, agent_kb.prompt_for(repo))
+        agent = ws / "kb/agent/AGENT.md"
+        if not agent.exists():
+            raise RuntimeError("No kb/agent/AGENT.md was written. See the log.")
+        text = agent.read_text()
+        recipes = sorted(p.name for p in (ws / "kb/agent/recipes").glob("*.md"))
+        update("Done", status="done")
+        store.post(ws, "assistant",
+                   f"Machine KB written to `kb/agent/`: AGENT.md ({len(text.split())} words) and "
+                   f"{len(recipes)} recipes ({', '.join(recipes) or 'none'}).\n\n```markdown\n{text}\n```")
+    except Exception as exc:  # shown in the UI
+        update("Failed", status="failed", error=str(exc))
+        store.post(ws, "assistant", f"⚠️ Sorry, that did not finish: {exc}")
+    finally:
+        (ws / "live.md").unlink(missing_ok=True)
+        try:
+            store.touch(ws)
+            store.archive(ws, job, status)
+        except OSError:
+            pass
+
 def main(ws: Path):
     job = store.read_json(ws / "job.json", {})
     repo = Path(store.read_json(ws / "meta.json", {})["repo"])
+    if job.get("kind") == "agent":
+        return main_agent(ws, repo, job)
     pid = job["page_id"]
     status = {**job, "status": "running", "pid": os.getpid(), "started": store.now()}
 

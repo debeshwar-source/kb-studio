@@ -1,7 +1,9 @@
-import html, json, os, re, subprocess, sys
+import html, io, json, os, re, subprocess, sys, zipfile
 from datetime import datetime
 from pathlib import Path
 import streamlit as st
+import streamlit.components.v1 as components
+from kbstudio import graph as graphmod
 from kbstudio import chatd, exporter, job as jobmod, store
 
 st.set_page_config(page_title="KB Studio", layout="wide")
@@ -199,6 +201,15 @@ hero = not have_kb and not messages and not job
 
 def repo_row():
     """Small repo path field and Create KB button."""
+    modes = ["human", "machine"]
+    mode = meta_ws.get("mode") if meta_ws.get("mode") in modes else "human"
+    mpick = st.radio("Mode", modes, index=modes.index(mode), horizontal=True, key=f"mode-{cid}",
+                     format_func=lambda m: "Human KB" if m == "human" else "Machine KB (for coding agents)",
+                     disabled=bool(job), label_visibility="collapsed")
+    if mpick != mode:
+        store.touch(ws, mode=mpick)
+        st.rerun()
+    machine = mpick == "machine"
     rc1, rcm, rc2 = st.columns([5, 2, 2])
     path = rc1.text_input("Repository path", value=meta_ws.get("repo") or "", key=f"repo-{cid}",
                           placeholder="Local repository path, e.g. /Users/me/project",
@@ -217,9 +228,14 @@ def repo_row():
     if pick != cur:
         store.touch(ws, model=pick)
         st.rerun()
-    if rc2.button("Create KB (10 pages)", type="primary", width="stretch",
-                  disabled=bool(job) or have_kb or repo is None,
-                  help="Write an overview of the whole project, at most 10 pages"):
+    if machine:
+        if rc2.button("Create machine KB", type="primary", width="stretch",
+                      disabled=bool(job) or (ws / "kb/agent/AGENT.md").exists() or repo is None,
+                      help="Write AGENT.md and recipes for a coding agent into kb/agent/"):
+            start(ws, kind="agent", page_id="agent")
+    elif rc2.button("Create KB (10 pages)", type="primary", width="stretch",
+                    disabled=bool(job) or have_kb or repo is None,
+                    help="Write an overview of the whole project, at most 10 pages"):
         start(ws, kind="overview", page_id="root")
     return repo
 
@@ -319,6 +335,59 @@ def file_cards(i, m):
             file_buttons(btns, pid_, f"{i}-{pid_}")
             doc_details(f"{i}-{pid_}", pid_)
 
+def graph_panel(ws):
+    """The chat's code graph, drawn as a picture. Built by the graph tool from the chat's own graph folder."""
+    if not (ws / "graph" / "graph.db").exists():
+        return
+    with st.expander("Code graph (picture of the communities and how they connect)"):
+        html_file = ws / "graph" / "graph.html"
+        repo = Path(store.read_json(ws / "meta.json", {}).get("repo") or "")
+        if not html_file.exists():
+            if st.button("Draw the code graph", key=f"draw-{ws.name}"):
+                with st.spinner("Drawing the graph"):
+                    try:
+                        graphmod.visualize(ws, repo)
+                    except RuntimeError as exc:
+                        st.error(str(exc))
+                st.rerun()
+            return
+        st.download_button("⬇ Open the code graph picture (HTML, opens in any browser)", html_file.read_bytes(),
+                           "code-graph.html", "text/html", width="stretch", key=f"graph-html-{ws.name}")
+        pdf_file = ws / "graph" / "code-graph.pdf"
+        if pdf_file.exists():
+            st.download_button("⬇ Code graph (PDF)", pdf_file.read_bytes(), "code-graph.pdf", "application/pdf",
+                               width="stretch", key=f"graph-pdf-{ws.name}")
+        elif st.button("Make a PDF of the code graph", key=f"pdf-{ws.name}"):
+            with st.spinner("Making the PDF"):
+                try:
+                    graphmod.pdf(ws)
+                except RuntimeError as exc:
+                    st.error(str(exc))
+            st.rerun()
+        if st.button("Open the code graph in my browser", key=f"open-graph-{ws.name}"):
+            subprocess.Popen(["open", str(html_file)])   # KB Studio runs on this Mac, so this opens the local file
+        st.caption(f"Or open it yourself: {html_file}")
+
+def agent_cards(ws):
+    """Machine-KB files of this chat: one download per file, plus a zip. Shown whenever the chat has them."""
+    base = ws / "kb/agent"
+    files = sorted(base.rglob("*.md")) if base.exists() else []
+    if not files:
+        return
+    graph_panel(ws)
+    with st.container(border=True):
+        st.markdown("**Machine KB** for coding agents: download a file, or all of them")
+        for p in files:
+            rel = p.relative_to(base).as_posix()
+            st.download_button(rel, p.read_bytes(), p.name, "text/markdown", width="stretch",
+                               key=f"agent-{ws.name}-{rel}")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in files:
+                z.write(p, p.relative_to(base).as_posix())
+        st.download_button("⬇ All files (.zip)", buf.getvalue(), "machine-kb.zip", "application/zip",
+                           width="stretch", type="tertiary", key=f"agent-zip-{ws.name}")
+
 def composer():
     return st.chat_input("Ask a question, or tell me what to change" if have_kb else "Ask anything about your code",
                          disabled=bool(job))
@@ -337,6 +406,7 @@ else:
         with st.chat_message(m["role"]):
             st.markdown(tidy(m["text"]))
             file_cards(i, m)
+    agent_cards(ws)
     if job:
         job_panel(ws)
     else:
