@@ -49,7 +49,11 @@ def chat_title(ws: Path, meta: dict) -> str:
         return meta["title"]
     first = next((m["text"] for m in read_json(chat_path(ws, "_chat"), {}).get("messages", [])
                   if m["role"] == "user"), "")
-    return first[:40] or (Path(meta["repo"]).name if meta.get("repo") else "New chat")
+    if first:
+        return first[:40]
+    project = Path(meta["repo"]).name if meta.get("repo") else ""
+    kind = "Machine KB" if meta.get("mode") == "machine" else "Human KB"
+    return f"{kind} · {project}" if project else "New chat"
 
 def chats() -> list:
     """All chats, newest first (includes workspaces created by earlier versions)."""

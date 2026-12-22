@@ -3,10 +3,16 @@ from datetime import datetime
 from pathlib import Path
 import streamlit as st
 import streamlit.components.v1 as components
-from kbstudio import graph as graphmod
-from kbstudio import chatd, exporter, job as jobmod, store
+from kbstudio import graph as graphmod, graph_svg as graphsvg, links as linkmod
+from kbstudio import chatd, exporter, job as jobmod, store, titles
 
 st.set_page_config(page_title="KB Studio", layout="wide")
+
+MODE_NAME = {"human": "Human KB", "machine": "Machine KB", "coding": "Coding"}
+MODE_HELP = {"human": "Readable documents for people: a reviewed, approved set of pages you can download as PDF or Word.",
+             "machine": "A short guide and recipes for coding agents, built from a code graph. Download the files and give them to your agent.",
+             "coding": "Describe a change. It is made in a working copy of your project, never in your repo, and the tokens and cost are shown for each approach."}
+APPROACH_LABEL = {"claude": "Claude Code", "hybrid": "Hybrid (index + batched edits)"}
 
 st.markdown("""<style>
 :root {--panel:#303030; --hover:#2a2a2a; --line:#333; --muted:#9a9a9a;}
@@ -41,6 +47,11 @@ st.markdown("""<style>
 [class*="st-key-card-"] [data-testid="stExpander"] summary {padding: .3rem 0; color: var(--muted); font-size: .92rem;}
 [class*="st-key-card-"] [data-testid="stExpanderDetails"] {border-top: 1px solid var(--line); padding-top: .9rem;}
 [class*="st-key-card-"] p {font-size: .95rem;}
+/* mode badge and cards */
+.mode-badge {font-size: .85rem; letter-spacing: .02em; color: var(--muted); margin: 0 0 1rem;}
+.mode-badge b {color: #d97757; font-weight: 500;}
+.mode-badge.machine b {color: #7fb3d5;}
+.recipe-when {color: var(--muted); font-size: .92rem; margin: .1rem 0 .6rem;}
 /* composer */
 [data-testid="stChatInput"] {max-width: 772px; margin-inline: auto; position: sticky; bottom: 1rem; z-index: 5; border-radius: 24px; background: var(--panel); border: 1px solid #3a3a3a; min-height: 6.2rem;}
 [data-testid="stChatInput"] > div, [data-testid="stChatInput"] textarea {background: transparent;}
@@ -83,6 +94,7 @@ ALSO = re.compile(r"_Updated: ((?:`[a-z0-9-]+`(?:, )?)+)_")
 
 def tidy(text):
     """Plain-language version of a stored message: no page ids, quieter citations."""
+    text = text.replace("From code reading (not in the graph):", ":orange[*From code reading, not in the graph:*]")
     if m := DONE.match(text):
         verb = "updated" if m[1] == "Updated" else "written"
         return f"I've {verb} **{m[2]}**. You can download it below. Tell me what to change and I'll update it."
@@ -136,6 +148,17 @@ def _delete_chat(name):
     elif store.delete_chat(store.WORKSPACES / name):
         st.session_state.pop("chat", None) if st.session_state.get("chat") == name else None
 
+def _delete_all():
+    """Delete every chat, except one that is still writing a reply."""
+    deleted, kept = 0, 0
+    for c in store.chats():
+        if running(c["ws"]):
+            kept += 1
+        elif store.delete_chat(c["ws"]):
+            deleted += 1
+    st.session_state.pop("chat", None)
+    st.session_state.flash = f"Deleted {deleted} chats." + (f" {kept} still writing a reply was kept." if kept else "")
+
 def _rename_chat(name):
     new = st.session_state.get(f"rename-{name}", "").strip()
     if new:
@@ -151,14 +174,27 @@ if not chats:
 if st.session_state.get("chat") not in {c["id"] for c in chats}:
     st.session_state.chat = chats[0]["id"]
 cid = st.session_state.chat
-st.sidebar.caption("Recents")
-for c in [c for c in chats if find in c["title"].lower()][:60]:
-    row, menu = st.sidebar.columns([6, 1], vertical_alignment="center")
-    row.button(c["title"], key=f"chat-{c['id']}", on_click=_open_chat, args=(c["id"],), width="stretch",
-               type="secondary" if c["id"] == cid else "tertiary")
-    with menu.popover("⋯", width="stretch"):
-        st.text_input("Rename", value=c["title"], key=f"rename-{c['id']}", on_change=_rename_chat, args=(c["id"],))
-        st.button("🗑 Delete chat", key=f"del-{c['id']}", on_click=_delete_chat, args=(c["id"],), width="stretch")
+def _has_content(c):
+    """A chat shows in Recents once it has a message or a KB. Empty ones stay on disk, but are hidden."""
+    return bool(store.read_json(store.chat_path(c["ws"], "_chat"), {}).get("messages")) or (c["ws"] / "kb").exists() and any((c["ws"] / "kb").rglob("*.md"))
+
+for c in chats[:60]:
+    titles.start(c["ws"])          # names untitled chats in the background, one at a time
+with st.sidebar.expander("Recents", expanded=False):
+    if chats:
+        with st.popover("Delete all chats", width="stretch"):
+            st.write(f"This deletes all {len(chats)} chats, with their documents. It can't be undone.")
+            st.button("Yes, delete all chats", type="primary", on_click=_delete_all, width="stretch",
+                      key="delete-all-chats")
+    for c in [c for c in chats if (c["id"] == cid or _has_content(c)) and find in c["title"].lower()][:60]:
+        row, menu = st.columns([6, 1], vertical_alignment="center")
+        mode_name = "Machine KB" if store.read_json(c["ws"] / "meta.json", {}).get("mode") == "machine" else "Human KB"
+        when = str(c["updated"])[:16].replace("T", " ")
+        row.button(c["title"], key=f"chat-{c['id']}", on_click=_open_chat, args=(c["id"],), width="stretch",
+                   type="secondary" if c["id"] == cid else "tertiary", help=f"{mode_name} · {when}")
+        with menu.popover("⋯", width="stretch"):
+            st.text_input("Rename", value=c["title"], key=f"rename-{c['id']}", on_change=_rename_chat, args=(c["id"],))
+            st.button("🗑 Delete chat", key=f"del-{c['id']}", on_click=_delete_chat, args=(c["id"],), width="stretch")
 if msg := st.session_state.pop("flash", None):
     st.sidebar.warning(msg)
 
@@ -201,15 +237,37 @@ hero = not have_kb and not messages and not job
 
 def repo_row():
     """Small repo path field and Create KB button."""
-    modes = ["human", "machine"]
+    modes = ["human", "machine", "coding"]
     mode = meta_ws.get("mode") if meta_ws.get("mode") in modes else "human"
     mpick = st.radio("Mode", modes, index=modes.index(mode), horizontal=True, key=f"mode-{cid}",
-                     format_func=lambda m: "Human KB" if m == "human" else "Machine KB (for coding agents)",
+                     format_func=lambda m: {"human": "Human KB (for people)", "machine": "Machine KB (for coding agents)",
+                                            "coding": "Coding (change a project)"}[m],
                      disabled=bool(job), label_visibility="collapsed")
+    st.caption(MODE_HELP[mpick])
     if mpick != mode:
         store.touch(ws, mode=mpick)
         st.rerun()
     machine = mpick == "machine"
+    if mpick == "coding":
+        approaches = list(APPROACH_LABEL)
+        cur_ap = meta_ws.get("approach") if meta_ws.get("approach") in approaches else "claude"
+        ap = st.radio("Approach", approaches, index=approaches.index(cur_ap), horizontal=True, key=f"approach-{cid}",
+                      format_func=lambda k: APPROACH_LABEL[k], disabled=bool(job), label_visibility="collapsed")
+        if ap != cur_ap:
+            store.touch(ws, approach=ap)
+            st.rerun()
+        rc1, rc2 = st.columns([5, 2])
+        path = rc1.text_input("Repository path", value=meta_ws.get("repo") or "", key=f"repo-{cid}",
+                              placeholder="Local repository path, e.g. /Users/me/project",
+                              label_visibility="collapsed", disabled=bool(job)).strip()
+        repo = Path(path).expanduser().resolve() if path else None
+        if repo and not repo.is_dir():
+            rc1.error("That folder does not exist.")
+            repo = None
+        if repo and str(repo) != meta_ws.get("repo"):
+            store.set_repo(ws, repo)
+        rc2.caption("Changes are made in a working copy.")
+        return repo
     rc1, rcm, rc2 = st.columns([5, 2, 2])
     path = rc1.text_input("Repository path", value=meta_ws.get("repo") or "", key=f"repo-{cid}",
                           placeholder="Local repository path, e.g. /Users/me/project",
@@ -336,14 +394,24 @@ def file_cards(i, m):
             doc_details(f"{i}-{pid_}", pid_)
 
 def graph_panel(ws):
-    """The chat's code graph, drawn as a picture. Built by the graph tool from the chat's own graph folder."""
+    """The chat's code graph: what it contains, when it was built, and how to see it."""
     if not (ws / "graph" / "graph.db").exists():
         return
-    with st.expander("Code graph (picture of the communities and how they connect)"):
+    repo = Path(store.read_json(ws / "meta.json", {}).get("repo") or "")
+    facts = (ws / "kb/agent/graph_facts.md").read_text(errors="ignore") if (ws / "kb/agent/graph_facts.md").exists() else ""
+    comm, _, flows = facts.partition("## Execution flows")
+    n_comm, n_flow = comm.count("\n- "), flows.count("\n- ")
+    built = datetime.fromtimestamp((ws / "graph" / "graph.db").stat().st_mtime).strftime("%d %b %Y, %H:%M")
+    with st.container(border=True):
+        st.markdown("**Code graph**")
+        st.caption(f"{n_comm} communities · {n_flow} execution flows · built {built}")
+        picture = graphsvg.svg(graphsvg.overview(ws, repo))
+        if picture:
+            st.html(picture)
         html_file = ws / "graph" / "graph.html"
-        repo = Path(store.read_json(ws / "meta.json", {}).get("repo") or "")
         if not html_file.exists():
-            if st.button("Draw the code graph", key=f"draw-{ws.name}"):
+            st.caption("The picture has not been drawn yet.")
+            if st.button("Draw the code graph", key=f"draw-{ws.name}", type="primary"):
                 with st.spinner("Drawing the graph"):
                     try:
                         graphmod.visualize(ws, repo)
@@ -351,44 +419,95 @@ def graph_panel(ws):
                         st.error(str(exc))
                 st.rerun()
             return
-        st.download_button("⬇ Open the code graph picture (HTML, opens in any browser)", html_file.read_bytes(),
-                           "code-graph.html", "text/html", width="stretch", key=f"graph-html-{ws.name}")
+        open_col, dl_col, pdf_col = st.columns(3)
+        if open_col.button("Open in browser", key=f"open-graph-{ws.name}", type="primary", width="stretch"):
+            subprocess.Popen(["open", str(html_file)])   # KB Studio runs on this Mac, so this opens the local file
+        dl_col.download_button("Picture (HTML)", html_file.read_bytes(), "code-graph.html", "text/html",
+                               width="stretch", key=f"graph-html-{ws.name}")
         pdf_file = ws / "graph" / "code-graph.pdf"
         if pdf_file.exists():
-            st.download_button("⬇ Code graph (PDF)", pdf_file.read_bytes(), "code-graph.pdf", "application/pdf",
-                               width="stretch", key=f"graph-pdf-{ws.name}")
-        elif st.button("Make a PDF of the code graph", key=f"pdf-{ws.name}"):
+            pdf_col.download_button("Picture (PDF)", pdf_file.read_bytes(), "code-graph.pdf", "application/pdf",
+                                    width="stretch", key=f"graph-pdf-{ws.name}")
+        elif pdf_col.button("Make PDF", key=f"pdf-{ws.name}", width="stretch"):
             with st.spinner("Making the PDF"):
                 try:
                     graphmod.pdf(ws)
                 except RuntimeError as exc:
                     st.error(str(exc))
             st.rerun()
-        if st.button("Open the code graph in my browser", key=f"open-graph-{ws.name}"):
-            subprocess.Popen(["open", str(html_file)])   # KB Studio runs on this Mac, so this opens the local file
-        st.caption(f"Or open it yourself: {html_file}")
+        st.caption(f"Saved at {html_file}")
+
+def _open_human(chat, page):
+    """Jump from a machine recipe to the human page that covers the same files."""
+    st.session_state.chat = chat
+    st.session_state.page = page
 
 def agent_cards(ws):
-    """Machine-KB files of this chat: one download per file, plus a zip. Shown whenever the chat has them."""
+    """The machine KB of this chat: readable guide, recipe cards with a human link, review mark and explanation."""
     base = ws / "kb/agent"
     files = sorted(base.rglob("*.md")) if base.exists() else []
     if not files:
         return
     graph_panel(ws)
-    with st.container(border=True):
-        st.markdown("**Machine KB** for coding agents: download a file, or all of them")
+    guide = base / "AGENT.md"
+    recipes = [p for p in files if p.parent.name == "recipes"]
+    repo = Path(store.read_json(ws / "meta.json", {}).get("repo") or "")
+    reviewed_by = linkmod.reviews(ws)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for p in files:
-            rel = p.relative_to(base).as_posix()
-            st.download_button(rel, p.read_bytes(), p.name, "text/markdown", width="stretch",
-                               key=f"agent-{ws.name}-{rel}")
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            for p in files:
-                z.write(p, p.relative_to(base).as_posix())
-        st.download_button("⬇ All files (.zip)", buf.getvalue(), "machine-kb.zip", "application/zip",
-                           width="stretch", type="tertiary", key=f"agent-zip-{ws.name}")
+            z.write(p, p.relative_to(base).as_posix())
+    with st.container(border=True):
+        head, zipcol = st.columns([3, 2], vertical_alignment="center")
+        head.markdown(f"**Machine KB** · {len(recipes)} recipes")
+        zipcol.download_button("⬇ Download all (.zip)", buf.getvalue(), "machine-kb.zip", "application/zip",
+                               width="stretch", key=f"agent-zip-{ws.name}")
+        if guide.exists():
+            with st.expander("Guide for the coding agent (AGENT.md)"):
+                st.markdown(guide.read_text(errors="ignore"))
+            st.download_button("⬇ AGENT.md", guide.read_bytes(), "AGENT.md", "text/markdown",
+                               key=f"agent-guide-{ws.name}")
+        for p in recipes:
+            text = p.read_text(errors="ignore")
+            when = re.search(r"## When\s*\n+(.+)", text)
+            title = p.stem.replace("-", " ").capitalize()
+            key = f"{ws.name}-{p.stem}"
+            with st.container(border=True):
+                st.markdown(f"**{title}**")
+                st.markdown(f'<div class="recipe-when">{when[1].strip() if when else ""}</div>', unsafe_allow_html=True)
+                who = reviewed_by.get(p.name)
+                st.caption(f"✓ Reviewed by {who['reviewer']} on {who['date'][:10]}" if who
+                           else "Not reviewed by a person yet")
+                link = linkmod.human_page_for(text, repo)
+                if link:
+                    st.button(f"Human page: {link['title']}", key=f"human-{key}", on_click=_open_human,
+                              args=(link["chat"], link["page"]), width="stretch")
+                explain_file = ws / "kb/agent/explain" / f"{p.stem}.md"
+                if explain_file.exists():
+                    with st.expander("Plain-language explanation"):
+                        st.markdown(explain_file.read_text(errors="ignore"))
+                elif st.button("Explain in plain words", key=f"explain-{key}", disabled=bool(job) or not repo.is_dir(),
+                               width="stretch"):
+                    start(ws, kind="explain", page_id=p.stem, name=p.stem)
+                review_col, action_col = st.columns([3, 2], vertical_alignment="bottom")
+                if who:
+                    if action_col.button("Clear review", key=f"unreview-{key}", width="stretch"):
+                        linkmod.clear_review(ws, p.name)
+                        st.rerun()
+                else:
+                    name_in = review_col.text_input("Reviewer", key=f"rev-name-{key}", placeholder="Your name",
+                                                    label_visibility="collapsed")
+                    if action_col.button("Mark reviewed", key=f"review-{key}", width="stretch"):
+                        if name_in.strip():
+                            linkmod.mark_reviewed(ws, p.name, name_in.strip())
+                            st.rerun()
+                        else:
+                            st.warning("Add your name first.")
+                st.download_button("⬇ Download", p.read_bytes(), p.name, "text/markdown", key=f"agent-{key}")
 
 def composer():
+    if meta_ws.get("mode") == "coding":
+        return st.chat_input("Describe a change to make in the project", disabled=bool(job))
     return st.chat_input("Ask a question, or tell me what to change" if have_kb else "Ask anything about your code",
                          disabled=bool(job))
 
@@ -398,10 +517,14 @@ if hero:
     st.markdown(f'<div class="hero"><span class="spark">✳</span> {hello}</div>', unsafe_allow_html=True)
     q = composer()
     repo = repo_row()
-    st.caption("Add the folder of your project and press **Create KB** for a written overview, or just ask about the code. "
-               "After that, tell me what to change and I'll update the document.")
+    st.caption("Three modes. **Human KB** writes readable documents for people. **Machine KB** writes a guide for coding agents, "
+               "built from a code graph. **Coding** makes a change in a working copy of your project and shows the tokens "
+               "and cost for each approach. Add your project folder, then choose the mode you need.")
 else:
     repo = repo_row()
+    mode_now = meta_ws.get("mode") if meta_ws.get("mode") in MODE_NAME else "human"
+    project = Path(meta_ws.get("repo") or "").name or "no project folder yet"
+    st.markdown(f'<div class="mode-badge {mode_now}"><b>{MODE_NAME[mode_now]}</b> · {project}</div>', unsafe_allow_html=True)
     for i, m in enumerate(messages):
         with st.chat_message(m["role"]):
             st.markdown(tidy(m["text"]))
@@ -416,7 +539,17 @@ else:
                 log = ws / "job.log"
                 st.code(log.read_text(errors="ignore")[-4000:] if log.exists() else last.get("error", ""), language="text")
     q = composer()
-if q:
+if q and meta_ws.get("mode") == "coding":
+    approach = meta_ws.get("approach") if meta_ws.get("approach") in APPROACH_LABEL else "claude"
+    if repo is None:
+        st.warning("Add the folder of your project first.")
+    elif approach == "hybrid" and not (ws / "kb/agent/AGENT.md").exists():
+        st.warning("The hybrid approach needs a machine KB. Create one in Machine KB mode first.")
+    else:
+        store.touch(ws)
+        store.post(ws, "user", q.strip())
+        start(ws, kind="code", request=q.strip(), approach=approach)
+elif q:
     if repo is None:
         st.warning("Add the folder of your project first.")
     else:

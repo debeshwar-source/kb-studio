@@ -3,7 +3,7 @@ import asyncio, json, os, subprocess, sys, time
 from pathlib import Path
 from claude_agent_sdk import (AgentDefinition, AssistantMessage, ClaudeAgentOptions, CLINotFoundError, ResultMessage,
                               StreamEvent, TextBlock, ToolUseBlock, query)
-from . import exporter, graph, indexer, store, validate
+from . import coder, exporter, graph, indexer, store, titles as titlemod, validate
 
 TIMEOUT = 1800
 # Token controls. Override with KB_MODEL, KB_EFFORT (low|medium|high), KB_MAX_TURNS.
@@ -180,6 +180,7 @@ async def chat_turn(ws: Path, repo: Path, job: dict, ask):
     store.write_json(path, chat)
     await asyncio.to_thread(export_files, ws, changed)
     store.post(ws, "assistant", answer or "(no answer)", files=changed)
+    titlemod.make(ws)                   # name the chat from its first question, as soon as it is answered
 
 def main_agent(ws: Path, repo: Path, job: dict):
     """Machine-mode run: writes kb/agent/AGENT.md and recipes for a coding agent, then posts the result."""
@@ -202,16 +203,89 @@ def main_agent(ws: Path, repo: Path, job: dict):
         run_claude(ws, repo, agent_kb.prompt_for(repo))
         agent = ws / "kb/agent/AGENT.md"
         if not agent.exists():
-            raise RuntimeError("No kb/agent/AGENT.md was written. See the log.")
+            raise RuntimeError("Claude did not write the guide. Try again, or choose a stronger model for this chat.")
         text = agent.read_text()
         recipes = sorted(p.name for p in (ws / "kb/agent/recipes").glob("*.md"))
         update("Done", status="done")
         store.post(ws, "assistant",
-                   f"Machine KB written to `kb/agent/`: AGENT.md ({len(text.split())} words) and "
-                   f"{len(recipes)} recipes ({', '.join(recipes) or 'none'}).\n\n```markdown\n{text}\n```")
+                   f"Your machine KB is ready: a guide of {len(text.split())} words and {len(recipes)} recipes, "
+                   "plus the code graph. Open the Machine KB panel below to read the guide, or download the files. "
+                   "Ask me anything about the code.")
     except Exception as exc:  # shown in the UI
         update("Failed", status="failed", error=str(exc))
-        store.post(ws, "assistant", f"⚠️ Sorry, that did not finish: {exc}")
+        store.post(ws, "assistant", f"⚠️ That did not finish. {exc} Open \"Something went wrong\" below for the details.")
+    finally:
+        (ws / "live.md").unlink(missing_ok=True)
+        try:
+            store.touch(ws)
+            store.archive(ws, job, status)
+        except OSError:
+            pass
+
+def main_explain(ws: Path, repo: Path, job: dict):
+    """Writes a plain-language explanation of one machine-KB recipe into kb/agent/explain/."""
+    name = job["name"]
+    status = {**job, "status": "running", "pid": os.getpid(), "started": store.now()}
+
+    def update(step, **kw):
+        status.update(step=step, **kw)
+        store.write_json(ws / "status.json", status)
+
+    try:
+        (ws / "job.log").write_text("")
+        (ws / "live.md").write_text("")
+        (ws / "kb/agent/explain").mkdir(parents=True, exist_ok=True)
+        update("Claude is explaining the recipe")
+        prompt = (f"Repository (read only): {repo}\n"
+                  f"Explain the recipe kb/agent/recipes/{name}.md in plain words for a developer who is new to this codebase. "
+                  "Read the files it names, and check them against the code before you explain them. Start with one sentence "
+                  "saying what kind of change the recipe is for. Then say, in short steps, what to edit and why. Cite each claim "
+                  "as [src: path/file.py:12-30]. Keep it under 400 words. Write it to kb/agent/explain/"
+                  f"{name}.md and change nothing else.")
+        run_claude(ws, repo, prompt)
+        out = ws / "kb/agent/explain" / f"{name}.md"
+        if not out.exists():
+            raise RuntimeError("No explanation was written. Try again.")
+        update("Done", status="done")
+        store.post(ws, "assistant", f"I've written a plain-language explanation of the **{name.replace('-', ' ')}** recipe. "
+                                    "Open it under the recipe in the Machine KB panel.")
+    except Exception as exc:  # shown in the UI
+        update("Failed", status="failed", error=str(exc))
+        store.post(ws, "assistant", f"⚠️ That did not finish. {exc}")
+    finally:
+        (ws / "live.md").unlink(missing_ok=True)
+        try:
+            store.touch(ws)
+            store.archive(ws, job, status)
+        except OSError:
+            pass
+
+def main_code(ws: Path, repo: Path, job: dict):
+    """A coding request: one run with the chosen approach, measured and posted to the chat."""
+    status = {**job, "status": "running", "pid": os.getpid(), "started": store.now()}
+
+    def update(step, **kw):
+        status.update(step=step, **kw)
+        store.write_json(ws / "status.json", status)
+
+    try:
+        (ws / "job.log").write_text("")
+        (ws / "live.md").write_text("")
+        approach = job.get("approach", "claude")
+        update("Making the change in a working copy" if approach == "claude" else "Making the change with the hybrid system")
+        model = model_for(ws)
+        row = coder.run(ws, repo, approach, job["request"], model)
+        update("Done", status="done")
+        text = (f"Done with **{row['approach_name']}** in {row['seconds']} s, "
+                f"changing {len(row['files'])} file(s)" + (": " + ", ".join(row["files"]) if row["files"] else "") + ".\n\n"
+                + coder.table([row]))
+        side = coder.compare(ws, row)
+        if side:
+            text += "\n\n" + side
+        store.post(ws, "assistant", text)
+    except Exception as exc:  # shown in the UI
+        update("Failed", status="failed", error=str(exc))
+        store.post(ws, "assistant", f"⚠️ That did not finish. {exc}")
     finally:
         (ws / "live.md").unlink(missing_ok=True)
         try:
@@ -225,6 +299,10 @@ def main(ws: Path):
     repo = Path(store.read_json(ws / "meta.json", {})["repo"])
     if job.get("kind") == "agent":
         return main_agent(ws, repo, job)
+    if job.get("kind") == "explain":
+        return main_explain(ws, repo, job)
+    if job.get("kind") == "code":
+        return main_code(ws, repo, job)
     pid = job["page_id"]
     status = {**job, "status": "running", "pid": os.getpid(), "started": store.now()}
 
