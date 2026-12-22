@@ -11,13 +11,12 @@ Before you start: kb/agent/graph_facts.md was generated from a code graph of thi
 
 Write exactly these files, relative to the current directory:
 
-1. kb/agent/AGENT.md (max 700 words), with these sections:
-   ## Repo map       directory -> one line of purpose, plus the key files and symbols as path::symbol
-   ## Conventions    rules every change must follow (config, caching, logging, errors, routes, models, naming). Only rules you
-                     confirmed in at least two places; name one example file for each.
-   ## Run and check  exact commands for build, lint and tests, taken from the repo's files. If there are none, say so.
-   ## Traps          things that look safe to change but are not (shared models, versioned copies, ordering, defaults)
-   ## Recipes        one line per recipe: `kb/agent/recipes/<name>.md - read when <situation>`
+1. kb/agent/AGENT.md, a short index of at most 250 words, with these parts in this order:
+   - First line: "All paths below are relative to the RecommendationService/ folder inside the project folder." (or the name of the repo folder you were given).
+   - "## Where things are": one line per key file or symbol, as `path::symbol`, for the main areas of the code (entry point, routes, services, models, repositories, cache, config, jobs). Use full relative paths.
+   - "## Conventions": at most 5 short rules, each with one example file. Only rules confirmed in two places.
+   - "## Traps": at most 5 short lines on things that look safe to change but are not (shared models between versions, duplicated defaults, ordering).
+   - "## Recipes": one line per recipe with its full path, `kb/agent/recipes/<name>.md: <when to use>`.
 
 2. kb/agent/recipes/<name>.md: 6 to 8 recipes for the most common KINDS of change a developer would make in this codebase.
    Decide the kinds by studying the code. Each recipe, max 350 words, with exactly these headings:
